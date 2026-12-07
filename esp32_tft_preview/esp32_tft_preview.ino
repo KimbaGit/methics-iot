@@ -61,7 +61,7 @@
 #define CAM_HOST         "esp32cam"       // -> esp32cam.local
 #define PREVIEW_Y        0
 #define PREVIEW_H        240              // 240 untuk FRAMESIZE_240X240; 176 untuk HQVGA
-#define JPG_MAX          45056
+#define JPG_MAX          65056
 #define MAX_FAILS        5
 
 // ---- Layar ----

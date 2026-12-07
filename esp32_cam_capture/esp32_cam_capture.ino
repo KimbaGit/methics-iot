@@ -26,6 +26,9 @@
   Endpoint lokal (butuh ?k=PREVIEW_KEY):
     GET /stream  stream MJPEG (dipakai ESP32 layar)
     GET /jpg     satu frame JPEG (untuk uji di browser)
+    GET /scan    halaman 4 foto burst terakhir yang dikirim ke server (+ info exposure)
+    GET /scan?i=1..4      satu foto burst terakhir (JPEG VGA, persis yang dikirim)
+    GET /vga?flash=0|1    ambil satu foto VGA baru dengan setelan capture (saat tidak streaming)
 
   secrets.h: WIFI_SSID, WIFI_PASSWORD, DEVICE_TOKEN (untuk web service),
   PREVIEW_KEY, dan SERVER_ROOT_CA untuk koneksi HTTPS.
@@ -52,7 +55,8 @@
 #endif
 
 // ---- Server & identitas ----
-#define FACE_URL          "https://api.algorithmics.web.id/scans"   // methics-face (SC)
+#define FACE_BASE_URL     "https://api.algorithmics.web.id"         // methics-face (SC)
+#define FACE_URL          FACE_BASE_URL "/scans"
 #define BASE_URL          "https://dash.algorithmics.web.id"        // web service (SE)
 #define RESULT_PATH       "/api/v1/scans/"                          // + scan_id (polling hasil, SE)
 #define DEVICE_ID         "ESP32-CAM-A1"   // bawaan; bisa ditimpa lewat serial "DEVICEID ..."
@@ -87,13 +91,14 @@
 // Methics-face saat ini memverifikasi format lama. Aktifkan nilai 1 hanya
 // setelah SC mengonfirmasi server mendukung distance_cm/flash dalam HMAC.
 #ifndef SCAN_LIVENESS_V2
-#define SCAN_LIVENESS_V2 0
+#define SCAN_LIVENESS_V2 1
 #endif
 
 // ---- Burst foto & liveness ----
 #define FLASH_DUTY        110              // 0..255 (≈43%); samakan tiap scan, naikkan/turunkan saat kalibrasi
 #define FLASH_SETTLE_MS   60               // jeda setelah flash berubah sebelum membuang frame basi
-#define BURST_LOCK_AE     1                // 1 = kunci exposure/gain/WB selama burst (wajib untuk cek flash)
+#define BURST_LOCK_AE     1                // 1 = kunci exposure/gain selama burst (wajib untuk cek flash)
+#define BURST_LOCK_WB     0                // 0 = AWB tetap jalan. Di OV3660 set_whitebal(0) mematikan AWB -> foto hijau
 #define LOG_EXPOSURE      1                // 1 = cetak register exposure OV3660 sebelum/sesudah dikunci
 
 // ---- Kualitas gambar ----
@@ -122,6 +127,7 @@
 #define ENABLE_SERVER     1                // 0 = hanya preview (tanpa komunikasi ke server); untuk isolasi masalah
 #define DEBUG_HEAP        1                // 1 = cetak sisa memori tiap 5 detik
 #define DEBUG_SCAN        1                // 1 = cetak string_to_sign, tanda tangan dan isi balasan server
+#define KEEP_LAST_BURST   1                // 1 = simpan salinan burst terakhir di PSRAM untuk GET /scan
 
 // ---- Deteksi wajah lewat server (hanya dipakai bila FACE_BOX_ENABLED 1) ----
 #define FACE_PATH         "/api/v1/devices/face-box"
@@ -158,7 +164,7 @@ WiFiServer server(80);
 Preferences prefs;
 bool mdnsOk = false;
 String devId = DEVICE_ID;
-String devSecret;
+String devSecret="a53bdf75eb2a832e2e5bf127347c655d441727927925db4759ab9082a6ffabfc";
 IPAddress tftIp;                           // alamat DevKit (peminta stream), untuk GET /dist
 
 // Status scan (dibagi antara thread kamera dan netTask)
@@ -174,6 +180,17 @@ char scFlash[SCAN_FRAMES + 1];             // "0101"
 char scCapturedAt[25];
 char scDistance[12];                       // "28.4" atau "" bila gagal
 volatile int scCount = 0;
+char scExp[48] = "";                       // register exposure saat burst (OV3660)
+
+// Salinan burst terakhir untuk dilihat di browser (GET /scan)
+uint8_t* lastBuf[SCAN_FRAMES];
+size_t lastLen[SCAN_FRAMES];
+int lastCount = 0;
+int lastSeq = 0;
+char lastFlash[SCAN_FRAMES + 1] = "";
+char lastAt[25] = "";
+char lastDist[12] = "";
+char lastExp[48] = "";
 
 // Hasil terakhir
 volatile int resCode = RES_NONE;
@@ -579,6 +596,34 @@ void discardFrames(int n) {
   }
 }
 
+// Simpan salinan burst (persis byte yang dikirim ke server) agar bisa dilihat di /scan.
+void keepLastBurst() {
+#if KEEP_LAST_BURST
+  if (!psramFound()) return;               // tanpa PSRAM jangan habiskan DRAM
+  for (int i = 0; i < SCAN_FRAMES; i++) {
+    if (lastBuf[i]) free(lastBuf[i]);
+    lastBuf[i] = nullptr;
+    lastLen[i] = 0;
+  }
+  lastCount = 0;
+  for (int i = 0; i < scCount; i++) {
+    uint8_t* p = (uint8_t*)ps_malloc(scLen[i]);
+    if (!p) break;
+    memcpy(p, scBuf[i], scLen[i]);
+    lastBuf[i] = p;
+    lastLen[i] = scLen[i];
+    lastCount = i + 1;
+  }
+  strlcpy(lastFlash, scFlash, sizeof(lastFlash));
+  strlcpy(lastAt, scCapturedAt, sizeof(lastAt));
+  strlcpy(lastDist, scDistance, sizeof(lastDist));
+  strlcpy(lastExp, scExp, sizeof(lastExp));
+  lastSeq++;
+  Serial.printf("[SCAN] %d foto disimpan, lihat di http://%s/scan?k=<PREVIEW_KEY>\n", lastCount,
+                WiFi.localIP().toString().c_str());
+#endif
+}
+
 void captureScanFrames() {
   freeScanBuffers();
   flashSet(false);
@@ -590,9 +635,18 @@ void captureScanFrames() {
 #if BURST_LOCK_AE
   s->set_exposure_ctrl(s, 0);              // kunci exposure, gain, white balance selama burst
   s->set_gain_ctrl(s, 0);
+#if BURST_LOCK_WB
   s->set_whitebal(s, 0);
+#endif
   logExposure("terkunci");
 #endif
+  scExp[0] = 0;
+  if (s->id.PID == OV3660_PID && s->get_reg) {
+    uint32_t aec = ((uint32_t)(s->get_reg(s, 0x3500, 0xff) & 0x0f) << 16) |
+                   ((uint32_t)s->get_reg(s, 0x3501, 0xff) << 8) | (uint32_t)s->get_reg(s, 0x3502, 0xff);
+    uint32_t gain = ((uint32_t)(s->get_reg(s, 0x350a, 0xff) & 0x03) << 8) | (uint32_t)s->get_reg(s, 0x350b, 0xff);
+    snprintf(scExp, sizeof(scExp), "exposure %lu baris, gain %lu", (unsigned long)(aec >> 4), (unsigned long)gain);
+  }
   fetchDistance();                         // ambil median tepat sebelum burst foto
   unsigned long t0 = millis();
   int kept = 0;
@@ -629,7 +683,9 @@ void captureScanFrames() {
 #if BURST_LOCK_AE
   s->set_exposure_ctrl(s, 1);
   s->set_gain_ctrl(s, 1);
+#if BURST_LOCK_WB
   s->set_whitebal(s, 1);
+#endif
 #endif
   setPreviewMode();
   Serial.printf("[SCAN] burst %d/%d foto dalam %lu ms, flash=%s, jarak=\"%s\"\n", kept, SCAN_FRAMES,
@@ -640,6 +696,7 @@ void captureScanFrames() {
     scNextTry = millis() + RESULT_HOLD_MS + SCAN_RETRY_MS;
     scState = SC_IDLE;
   } else {
+    keepLastBurst();
     scState = SC_SENDING;                  // netTask mengirim
   }
 }
@@ -693,6 +750,87 @@ void serveJpg(WiFiClient& client) {
   esp_camera_fb_return(fb);
 }
 
+// Nilai angka dari query (?key=.. atau &key=..); def bila tidak ada.
+int queryInt(const String& req, const char* key, int def) {
+  String k = String(key) + "=";
+  int p = req.indexOf(String("?") + k);
+  if (p < 0) p = req.indexOf(String("&") + k);
+  if (p < 0) return def;
+  return req.substring(p + 1 + k.length()).toInt();
+}
+
+void sendJpeg(WiFiClient& c, const uint8_t* buf, size_t len, const char* filename) {
+  char hdr[220];
+  int n = snprintf(hdr, sizeof(hdr),
+                   "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n"
+                   "Content-Disposition: inline; filename=\"%s\"\r\n"
+                   "Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+                   (unsigned)len, filename);
+  c.write((const uint8_t*)hdr, n);
+  size_t off = 0;
+  while (off < len && c.connected()) {     // kirim per potongan agar buffer TCP tidak penuh
+    size_t w = c.write(buf + off, len - off > 4096 ? 4096 : len - off);
+    if (w == 0) break;
+    off += w;
+  }
+}
+
+// GET /scan -> halaman 4 foto; GET /scan?i=N -> foto ke-N burst terakhir.
+void serveScan(WiFiClient& c, const String& req) {
+  int i = queryInt(req, "i", 0);
+  if (i > 0) {
+    if (i > lastCount || !lastBuf[i - 1]) {
+      sendText(c, 404, "belum ada foto");
+      return;
+    }
+    char name[40];
+    snprintf(name, sizeof(name), "scan-%d-frame%d-flash%c.jpg", lastSeq, i, lastFlash[i - 1]);
+    sendJpeg(c, lastBuf[i - 1], lastLen[i - 1], name);
+    return;
+  }
+  String h = "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
+             "<title>Burst terakhir</title><body style='font-family:sans-serif;background:#111;color:#eee;margin:12px'>"
+             "<h3>Burst terakhir (#" + String(lastSeq) + ")</h3>";
+  if (lastCount == 0) {
+    h += "<p>Belum ada burst. Berdiri di depan layar sampai scan berjalan, lalu muat ulang halaman ini.</p>";
+  } else {
+    h += "<p>captured_at " + String(lastAt) + " &middot; flash " + lastFlash + " &middot; jarak " +
+         (lastDist[0] ? String(lastDist) + " cm" : String("-")) + (lastExp[0] ? " &middot; " + String(lastExp) : String("")) +
+         "</p><p>Klik foto untuk ukuran asli (640x480). Simpan dengan klik kanan.</p>";
+    for (int n = 1; n <= lastCount; n++) {
+      String u = "/scan?k=" + String(PREVIEW_KEY) + "&i=" + n + "&s=" + lastSeq;
+      h += "<figure style='display:inline-block;margin:4px'><a href='" + u + "'><img src='" + u +
+           "' width=320></a><figcaption>frame " + n + ", flash " + lastFlash[n - 1] + ", " +
+           String((unsigned)(lastLen[n - 1] / 1024)) + " KB</figcaption></figure>";
+    }
+  }
+  h += "</body>";
+  c.printf("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %u\r\n"
+           "Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+           (unsigned)h.length());
+  c.print(h);
+}
+
+// GET /vga?flash=0|1 -> satu foto VGA baru dengan setelan capture (AE otomatis).
+void serveVga(WiFiClient& c, const String& req) {
+  bool fl = queryInt(req, "flash", 0) == 1;
+  setCaptureMode();
+  flashSet(fl);
+  delay(150);
+  discardFrames(5);                        // beri waktu exposure menyesuaikan
+  camera_fb_t* fb = esp_camera_fb_get();
+  if (fb) {
+    sendJpeg(c, fb->buf, fb->len, fl ? "vga-flash1.jpg" : "vga-flash0.jpg");
+    esp_camera_fb_return(fb);
+  } else {
+    sendText(c, 503, "no frame");
+  }
+  flashSet(false);
+  setPreviewMode();
+}
+
+void handleHttp(WiFiClient& client, bool busy = false);
+
 // Stream MJPEG: satu koneksi, frame dikirim terus-menerus.
 void serveStream(WiFiClient& client) {
   client.setNoDelay(true);
@@ -709,7 +847,16 @@ void serveStream(WiFiClient& client) {
   streamStart = millis();
   facePresent = false;
   if (FLASH_MODE == 1) flashSet(true);
+  unsigned long lastSide = 0;
   while (client.connected() && WiFi.status() == WL_CONNECTED) {
+    if (millis() - lastSide >= 200) {      // permintaan lain (mis. /scan dari browser) selama stream
+      lastSide = millis();
+      WiFiClient side = server.available();
+      if (side) {
+        handleHttp(side, true);
+        side.stop();
+      }
+    }
     if (scDoCapture) {
       scDoCapture = false;
       captureScanFrames();
@@ -806,7 +953,7 @@ void serveStream(WiFiClient& client) {
   Serial.printf("[HTTP] stream selesai, %lu frame\n", frames);
 }
 
-void handleHttp(WiFiClient& client) {
+void handleHttp(WiFiClient& client, bool busy) {
   char line[200];
   if (!readLine(client, line, sizeof(line), 1000)) {
     Serial.println("[HTTP] tidak ada permintaan (timeout)");
@@ -825,10 +972,16 @@ void handleHttp(WiFiClient& client) {
     sendText(client, 403, "forbidden");
     return;
   }
-  if (req.startsWith("GET /stream")) {
+  if (req.startsWith("GET /scan")) {
+    serveScan(client, req);
+  } else if (busy && (req.startsWith("GET /stream") || req.startsWith("GET /jpg") || req.startsWith("GET /vga"))) {
+    sendText(client, 409, "kamera sedang streaming ke layar; /scan tetap bisa dibuka");
+  } else if (req.startsWith("GET /stream")) {
     serveStream(client);
   } else if (req.startsWith("GET /jpg")) {
     serveJpg(client);
+  } else if (req.startsWith("GET /vga")) {
+    serveVga(client, req);
   } else {
     sendText(client, 404, "not found");
   }
@@ -862,6 +1015,40 @@ bool sendPing() {
   addAuth(http);
   int code = http.POST(String("device_id=") + devId);
   Serial.printf("[PING] HTTP %d\n", code);
+  http.end();
+  return code >= 200 && code < 300;
+}
+
+static void addDeviceSig(HTTPClient& http, const String& ts, const String& sig) {
+  http.addHeader("X-Device-Id", devId);
+  http.addHeader("X-Device-Timestamp", ts);
+  http.addHeader("X-Device-Signature", sig);
+}
+
+
+bool sendPingToFace() {
+  time_t now = time(nullptr);
+  if (now < 1700000000) {                 // NTP belum sinkron (jam masih 1970)
+    Serial.println("[PING] NTP belum sinkron");
+    return false;
+  }
+  if (devSecret.length() != 64) {
+    Serial.println("[PING] DEVICE_SECRET belum diisi (kirim: SECRET <64 hex>)");
+    return false;
+  }
+  String ts  = String((uint32_t)now);
+  String msg = ts + "\n" + devId + "\nping";
+  char sig[65];
+  hmacSha256Hex(devSecret, msg, sig);
+
+  HTTPClient http;
+  http.setReuse(true);
+  http.setTimeout(HTTP_TIMEOUT_MS);
+  http.begin(net, String(FACE_BASE_URL) + "/devices/ping");
+  addDeviceSig(http, ts, sig);
+  int code = http.POST((uint8_t*)nullptr, 0);   // tanpa body
+  String body = http.getString();
+  Serial.printf("[PING] HTTP %d %s\n", code, body.c_str());
   http.end();
   return code >= 200 && code < 300;
 }
@@ -1133,6 +1320,7 @@ void netTask(void*) {
 #endif
       if (!pinged || now - lastPing >= PING_INTERVAL_MS) {
         sendPing();
+        sendPingToFace();
         lastPing = now;
         pinged = true;
       }
