@@ -6,7 +6,7 @@
     1. Pemicu (FACE_BOX_ENABLED): wajah stabil di kotak, atau orang berdiri
        SCAN_DELAY_MS di depan layar.
     2. CAM meminta jarak HC-SR04 ke DevKit (GET /dist), lalu mengambil burst
-       4 foto VGA bergantian tanpa/dengan flash (0101), exposure dikunci.
+       4 foto VGA. SCAN_LIVENESS_V2=0 memakai tanpa flash; V2 memakai 0101.
     3. POST https://api.algorithmics.web.id/scans (multipart) dengan header
        X-Device-Id, X-Device-Timestamp, X-Device-Signature (HMAC-SHA256
        DEVICE_SECRET). Tanpa Authorization.
@@ -16,21 +16,19 @@
     5. Hasil diteruskan ke layar lewat header stream X-Res, X-Seq, X-Name,
        X-Nim, X-Msg, X-Qr.
 
-  Rahasia perangkat (DEVICE_SECRET, 64 heksadesimal) disimpan di NVS. Isi lewat
+  Rahasia perangkat (DEVICE_SECRET, 64 heksadesimal) hanya disimpan di NVS. Isi lewat
   Serial Monitor (115200, kirim dengan Newline):
       SECRET <64 hex>
       DEVICEID ESP32-CAM-A1
       SHOW        (tampilkan ID, status secret, jam)
       SELFTEST    (uji tanda tangan dengan data uji dari panduan)
-  Alternatif untuk uji cepat: #define DEVICE_SECRET "..." di secrets.h
-  (jangan di-commit / dibagikan).
 
   Endpoint lokal (butuh ?k=PREVIEW_KEY):
     GET /stream  stream MJPEG (dipakai ESP32 layar)
     GET /jpg     satu frame JPEG (untuk uji di browser)
 
   secrets.h: WIFI_SSID, WIFI_PASSWORD, DEVICE_TOKEN (untuk web service),
-  PREVIEW_KEY, opsional DEVICE_SECRET dan SERVER_ROOT_CA.
+  PREVIEW_KEY, dan SERVER_ROOT_CA untuk koneksi HTTPS.
 
   Board: "AI Thinker ESP32-CAM", PSRAM: Enabled.
 */
@@ -83,7 +81,14 @@
 #define SCAN_HTTP_TIMEOUT 10000            // ms, timeout /scans (panduan: 10 dtk)
 #define POLL_INTERVAL_MS  1000UL           // polling hasil ke SE
 #define POLL_MAX_MS       20000UL
+#define POLL_QR_MAX_MS    65000UL          // QR berlaku 60 dtk di Go, beri toleransi jaringan
 #define MAX_FRAME_BYTES   (300 * 1024)     // batas server per foto
+
+// Methics-face saat ini memverifikasi format lama. Aktifkan nilai 1 hanya
+// setelah SC mengonfirmasi server mendukung distance_cm/flash dalam HMAC.
+#ifndef SCAN_LIVENESS_V2
+#define SCAN_LIVENESS_V2 0
+#endif
 
 // ---- Burst foto & liveness ----
 #define FLASH_DUTY        110              // 0..255 (≈43%); samakan tiap scan, naikkan/turunkan saat kalibrasi
@@ -144,7 +149,8 @@
 
 // Kode hasil yang dikirim ke layar (header X-Res)
 enum { RES_NONE = 0, RES_CHECKING = 1, RES_HADIR = 2, RES_UNKNOWN = 3, RES_NOFACE = 4,
-       RES_REVIEW = 5, RES_TWIN = 6, RES_ERROR = 7, RES_RETAKE = 8, RES_INFO = 9 };
+       RES_REVIEW = 5, RES_TWIN = 6, RES_ERROR = 7, RES_RETAKE = 8, RES_INFO = 9,
+       RES_LATE = 10 };
 enum { SC_IDLE = 0, SC_CAPTURING = 1, SC_SENDING = 2 };
 
 static WiFiClientSecure net;               // hanya dipakai netTask
@@ -152,7 +158,7 @@ WiFiServer server(80);
 Preferences prefs;
 bool mdnsOk = false;
 String devId = DEVICE_ID;
-String devSecret = "S5ENl4_w7LQzS00yMEpZ82qk93fo-tn-xIRnYebyBOY";
+String devSecret;
 IPAddress tftIp;                           // alamat DevKit (peminta stream), untuk GET /dist
 
 // Status scan (dibagi antara thread kamera dan netTask)
@@ -375,10 +381,17 @@ void sha256Multi(const uint8_t* const* bufs, const size_t* lens, int n, char out
   toHex(digest, 32, out);
 }
 
-// string_to_sign = timestamp\ndevice_id\ncaptured_at\ndistance_cm\nflash\nframes_sha256
+// Format V1: timestamp\ndevice_id\ncaptured_at\nframes_sha256
+// Format V2 menambahkan distance_cm dan flash sebelum frames_sha256.
 String stringToSign(const String& ts, const String& id, const char* capturedAt,
                     const char* distance, const char* flash, const char* framesHash) {
+#if SCAN_LIVENESS_V2
   return ts + "\n" + id + "\n" + capturedAt + "\n" + distance + "\n" + flash + "\n" + framesHash;
+#else
+  (void)distance;
+  (void)flash;
+  return ts + "\n" + id + "\n" + capturedAt + "\n" + framesHash;
+#endif
 }
 
 // Uji dengan data uji dari panduan: hasil harus sama persis.
@@ -392,7 +405,11 @@ bool selfTest() {
   String sts = stringToSign("1796457662", "ESP32-CAM-A1", "2026-12-05T08:01:02Z", "28.4", "0101", fh);
   hmacSha256Hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", sts, sig);
   bool okH = strcmp(fh, "86ed9b6c6a5d1fcf3265ad237e8ea4af9f35c5c6b05df8f1ce6eeda8271d6dfb") == 0;
+#if SCAN_LIVENESS_V2
   bool okS = strcmp(sig, "4bca46357e35834e629ec16782a2c5203aa2657393e32fe2198ab9c8519a73f1") == 0;
+#else
+  bool okS = strcmp(sig, "b4e4684dc5e7ae4ae0373c08e4249bbc4a63ca9a1570096687c3006f4e4d80d3") == 0;
+#endif
   Serial.printf("[SELFTEST] frames_sha256 %s, signature %s\n", okH ? "OK" : "SALAH", okS ? "OK" : "SALAH");
   if (!okH || !okS) Serial.printf("[SELFTEST] dapat hash=%s sig=%s\n", fh, sig);
   return okH && okS;
@@ -425,9 +442,6 @@ void loadIdentity() {
   String sec = prefs.getString("dev_secret", "");
   prefs.end();
   if (validDeviceId(id)) devId = id;
-#ifdef DEVICE_SECRET
-  if (!validSecret(sec)) sec = DEVICE_SECRET;
-#endif
   devSecret = validSecret(sec) ? sec : "";
 }
 
@@ -579,10 +593,15 @@ void captureScanFrames() {
   s->set_whitebal(s, 0);
   logExposure("terkunci");
 #endif
+  fetchDistance();                         // ambil median tepat sebelum burst foto
   unsigned long t0 = millis();
   int kept = 0;
   for (int i = 0; i < SCAN_FRAMES; i++) {
+#if SCAN_LIVENESS_V2
     bool fl = (i % 2) == 1;                // 0101: tanpa, dengan, tanpa, dengan
+#else
+    bool fl = false;                       // format methics-face saat ini belum memakai metadata liveness
+#endif
     flashSet(fl);
     delay(FLASH_SETTLE_MS);
     discardFrames(1);                      // frame pertama setelah toggle bisa terekspos sebelum perubahan
@@ -693,7 +712,6 @@ void serveStream(WiFiClient& client) {
   while (client.connected() && WiFi.status() == WL_CONNECTED) {
     if (scDoCapture) {
       scDoCapture = false;
-      fetchDistance();                     // stream sempat berhenti sebentar; DevKit membalas dari loop pembacaannya
       captureScanFrames();
     }
     camera_fb_t* fb = esp_camera_fb_get();
@@ -824,6 +842,17 @@ void addAuth(HTTPClient& http) {
   http.addHeader("X-Device-Id", devId);
 }
 
+void addPollAuth(HTTPClient& http, const String& path) {
+  addAuth(http);
+  char timestamp[25];
+  rfc3339Now(timestamp, sizeof(timestamp));
+  String message = String(timestamp) + "\nGET\n" + path + "\n" + devId;
+  char signature[65];
+  hmacSha256Hex(DEVICE_TOKEN, message, signature);
+  http.addHeader("X-Device-Timestamp", timestamp);
+  http.addHeader("X-Device-Signature", signature);
+}
+
 bool sendPing() {
   HTTPClient http;
   http.setReuse(true);
@@ -878,17 +907,20 @@ void postFace() {
 
 // Polling hasil akhir ke web service (SE) memakai scan_id. true = hasil final didapat
 // (atau dihentikan karena error); out "lock" menandai scan tidak perlu diulang.
-// Format balasan SE masih disepakati (scan-flow.md bagian 6); parser ini toleran.
+// Go memverifikasi Bearer DEVICE_TOKEN dan HMAC timestamp/method/path/device_id.
 void pollResult(const String& scanId, bool& lock) {
   HTTPClient http;
   http.setReuse(true);
   http.setTimeout(HTTP_TIMEOUT_MS);
-  String url = String(BASE_URL) + RESULT_PATH + scanId;
+  String path = String(RESULT_PATH) + scanId;
+  String url = String(BASE_URL) + path;
   unsigned long t0 = millis();
+  unsigned long qrStarted = 0;
+  bool qrShown = false;
   lock = true;
-  while (millis() - t0 < POLL_MAX_MS) {
+  while (qrShown ? millis() - qrStarted < POLL_QR_MAX_MS : millis() - t0 < POLL_MAX_MS) {
     http.begin(net, url);
-    addAuth(http);
+    addPollAuth(http, path);
     int code = http.GET();
     String body = code > 0 ? http.getString() : "";
     http.end();
@@ -908,7 +940,21 @@ void pollResult(const String& scanId, bool& lock) {
         setResult(RES_HADIR, name, nim, msg);
         return;
       } else if (state == "perlu_qr") {
-        setResult(RES_TWIN, "", "", "Verifikasi tambahan", qr);
+        if (!qrShown) {
+          if (!qr[0]) {
+            setResult(RES_ERROR, "", "", "QR tidak tersedia");
+            return;
+          }
+          setResult(RES_TWIN, "", "", "Verifikasi tambahan", qr);
+          qrStarted = millis();
+          qrShown = true;
+        }
+      } else if (state == "terlambat") {
+        setResult(RES_LATE, name, nim, msg);
+        return;
+      } else if (state == "qr_kedaluwarsa") {
+        setResult(RES_INFO, "", "", msg[0] ? msg : "QR kedaluwarsa");
+        lock = false;
         return;
       } else if (state == "tidak_dikenali") {
         setResult(RES_UNKNOWN, "", "", "Wajah tidak terdaftar");
@@ -924,7 +970,8 @@ void pollResult(const String& scanId, bool& lock) {
     }                                       // 404 / error jaringan: anggap belum ada, coba lagi
     vTaskDelay(POLL_INTERVAL_MS / portTICK_PERIOD_MS);
   }
-  setResult(RES_ERROR, "", "", "Hasil belum tersedia");
+  if (qrShown) setResult(RES_INFO, "", "", "QR belum diverifikasi");
+  else setResult(RES_ERROR, "", "", "Hasil belum tersedia");
 }
 
 // Kirim scan ke methics-face: multipart + tanda tangan HMAC per perangkat.
@@ -950,8 +997,10 @@ void postScan() {
       head += String("--") + B + "\r\nContent-Disposition: form-data; name=\"" + name + "\"\r\n\r\n" + value + "\r\n";
     };
     field("captured_at", scCapturedAt);      // field teks dulu, baru image
+#if SCAN_LIVENESS_V2
     field("distance_cm", scDistance);
     field("flash", scFlash);
+#endif
     String partHead[SCAN_FRAMES];
     String tail = String("--") + B + "--\r\n";
     size_t total = head.length() + tail.length();
@@ -1118,7 +1167,7 @@ void setup() {
 #ifdef SERVER_ROOT_CA
   net.setCACert(SERVER_ROOT_CA);
 #else
-  net.setInsecure();   // terenkripsi tetapi server tidak diverifikasi
+  Serial.println("[TLS] SERVER_ROOT_CA belum diatur; koneksi HTTPS akan gagal secara aman");
 #endif
 
   WiFi.mode(WIFI_STA);

@@ -20,7 +20,7 @@
       sama dengan esp32_qr_display) untuk dipindai dengan HP.
 
   secrets.h (folder yang sama): WIFI_SSID, WIFI_PASSWORD, DEVICE_TOKEN,
-  PREVIEW_KEY, opsional CAM_IP dan SERVER_ROOT_CA.
+  PREVIEW_KEY, SERVER_ROOT_CA, dan opsional CAM_IP.
 
   Library tambahan: "TJpg_Decoder" (Bodmer).
   Saran: di User_Setup.h TFT_eSPI set SPI_FREQUENCY 40000000 agar gambar lancar.
@@ -260,7 +260,8 @@ void setStatus(const char* s) {
 // Hasil absensi & QR (kembar)
 // ---------------------------------------------------------------------------
 enum { RES_NONE = 0, RES_CHECKING = 1, RES_HADIR = 2, RES_UNKNOWN = 3, RES_NOFACE = 4,
-       RES_REVIEW = 5, RES_TWIN = 6, RES_ERROR = 7, RES_RETAKE = 8, RES_INFO = 9 };
+       RES_REVIEW = 5, RES_TWIN = 6, RES_ERROR = 7, RES_RETAKE = 8, RES_INFO = 9,
+       RES_LATE = 10 };
 
 int hdrRes = 0, hdrSeq = 0, hdrHold = 0;
 int lastHold = -1;                // dari header stream
@@ -401,12 +402,15 @@ void startQr() {
 
 void showResult(int code) {
   if (code == RES_TWIN) { startQr(); return; }
+  qrMode = false;
+  qrExternal = false;
   uint16_t bg, fg = TFT_WHITE;
   const char* title;
   const char* line2 = hdrMsg;
   uint8_t n = 1; unsigned long onMs = 120, offMs = 100;
   switch (code) {
     case RES_HADIR:   bg = TFT_DARKGREEN; resultColor = TFT_GREEN;  title = "HADIR";           n = 1; onMs = 500; break;
+    case RES_LATE:    bg = TFT_ORANGE;    resultColor = TFT_ORANGE; title = "TERLAMBAT";       fg = TFT_BLACK; n = 2; break;
     case RES_UNKNOWN: bg = TFT_ORANGE;    resultColor = TFT_ORANGE; title = "TIDAK DIKENALI";  fg = TFT_BLACK; n = 3; break;
     case RES_NOFACE:  bg = TFT_YELLOW;    resultColor = TFT_YELLOW; title = "WAJAH TIDAK TERBACA"; fg = TFT_BLACK; line2 = "Hadap kamera, coba lagi"; n = 2; break;
     case RES_REVIEW:  bg = TFT_NAVY;      resultColor = TFT_CYAN;   title = "DITINJAU PETUGAS"; n = 2; onMs = 250; break;
@@ -420,7 +424,7 @@ void showResult(int code) {
   tft.setTextDatum(MC_DATUM);
   int cx = tft.width() / 2;
   tft.drawString(title, cx, top + 18, strlen(title) > 14 ? 2 : 4);
-  if (code == RES_HADIR) {
+  if (code == RES_HADIR || code == RES_LATE) {
     tft.drawString(hdrName, cx, top + 44, strlen(hdrName) > 14 ? 2 : 4);
     tft.drawString(hdrNim, cx, top + 66, 2);
   } else {
@@ -742,7 +746,7 @@ bool sendPing() {
 #ifdef SERVER_ROOT_CA
     secure.setCACert(SERVER_ROOT_CA);
 #else
-    secure.setInsecure();
+    Serial.println("[TLS] SERVER_ROOT_CA belum diatur; heartbeat HTTPS akan gagal secara aman");
 #endif
     http.begin(secure, url);
   } else {
